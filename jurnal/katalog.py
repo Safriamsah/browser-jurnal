@@ -2,29 +2,67 @@
 
 Dipakai untuk mencari artikel langsung lewat fitur cari bawaan tiap jurnal, tanpa mesin pencari. Katalog diisi
 otomatis dari hasil pencarian (plus jurnal lain di instalasi yang sama), dari impor daftar jurnal DOAJ, dan manual.
-Disimpan di Supabase (Postgres via supabase-py).
+Disimpan di SQLite; satu objek `Katalog` hanya dipakai di satu thread.
 """
 
 import csv
 import io
 import json
 import math
-import os
 import re
+import sqlite3
 import time
 from collections import defaultdict
+from pathlib import Path
 from urllib.parse import urlparse
-
-from supabase import Client, create_client
 
 from jurnal.padanan import kelompok_konsep, penanda_bidang
 from jurnal.relevansi import kata_penting
 
+LOKASI = Path(__file__).resolve().parent.parent / ".data" / "katalog.sqlite3"
 URL_CSV_DOAJ = "https://doaj.org/csv"  # dump resmi semua jurnal DOAJ; API pencariannya dibatasi 1.000 rekaman
 BLOKIR_DETIK = 24 * 3600
 TTL_CACHE = 24 * 3600  # detik halaman hasil pencarian OJS disimpan
 GAGAL_MAKS = 3  # jurnal/instalasi yang gagal dihubungi berturut-turut sebanyak ini dilewati
 _MAKS_KATA_KUNCI = 60
+
+_SKEMA = """
+CREATE TABLE IF NOT EXISTS instalasi (
+    dasar TEXT PRIMARY KEY,
+    cari_situs INTEGER,
+    status TEXT NOT NULL DEFAULT 'baru',
+    blokir_sampai REAL NOT NULL DEFAULT 0,
+    gagal_berturut INTEGER NOT NULL DEFAULT 0,
+    dicek_tetangga REAL NOT NULL DEFAULT 0,
+    diperbarui REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jurnal (
+    id INTEGER PRIMARY KEY,
+    beranda TEXT NOT NULL UNIQUE,
+    dasar TEXT NOT NULL,
+    nama TEXT,
+    kata_kunci TEXT NOT NULL DEFAULT '',
+    token TEXT NOT NULL DEFAULT '',
+    sumber TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'baru',
+    gagal_berturut INTEGER NOT NULL DEFAULT 0,
+    jumlah_temuan INTEGER NOT NULL DEFAULT 0,
+    ditambah REAL NOT NULL,
+    terakhir_dicari REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS jurnal_dasar ON jurnal (dasar);
+CREATE TABLE IF NOT EXISTS riwayat (
+    jurnal_id INTEGER NOT NULL,
+    kata TEXT NOT NULL,
+    temuan INTEGER NOT NULL,
+    PRIMARY KEY (jurnal_id, kata)
+);
+CREATE TABLE IF NOT EXISTS cache_ojs (
+    url TEXT PRIMARY KEY,
+    dibuat REAL NOT NULL,
+    hasil TEXT NOT NULL
+);
+"""
 
 # OJS dengan index.php: .../index.php/<jurnal>/... ; segmen "index" berarti tingkat situs, bukan jurnal.
 _OJS_INDEX = re.compile(r"^(?P<dasar>https?://[^?#]*?/index\.php)/(?P<jurnal>[^/?#]+)", re.I)
@@ -73,36 +111,22 @@ def _token(nama: str | None, kata_kunci: list[str]) -> str:
     return " ".join(kata_penting(" ".join([nama or "", *kata_kunci])))
 
 
-def _chunked(seq, size: int = 500):
-    seq = list(seq)
-    for i in range(0, len(seq), size):
-        yield seq[i : i + size]
-
-
 class Katalog:
     """`jam` bisa diganti (mis. jam palsu) untuk pengujian."""
 
-    def __init__(
-        self,
-        lokasi=None,
-        jam=time.time,
-        url: str | None = None,
-        key: str | None = None,
-    ):
-        supabase_url = (url or os.environ.get("SUPABASE_URL") or "").strip()
-        supabase_key = (
-            key
-            or os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
-            or os.environ.get("SUPABASE_ANON_KEY")
-            or ""
-        ).strip()
-        if not supabase_url or not supabase_key:
-            raise RuntimeError("SUPABASE_URL dan SUPABASE_ANON_KEY (atau SUPABASE_SERVICE_ROLE_KEY) wajib diatur.")
-        self._sb: Client = create_client(supabase_url, supabase_key)
+    def __init__(self, lokasi: str | Path = LOKASI, jam=time.time):
+        if str(lokasi) != ":memory:":
+            Path(lokasi).parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(str(lokasi), timeout=30, isolation_level=None)
+        if str(lokasi) != ":memory:":
+            self._db.execute("PRAGMA journal_mode=WAL")  # baca tetap jalan saat impor sedang menulis
+        self._db.executescript(_SKEMA)
+        if str(lokasi) != ":memory:":
+            self._db.execute("PRAGMA synchronous=NORMAL")  # aman untuk WAL; ratusan penulisan kecil per pencarian
         self._jam = jam
 
     def close(self) -> None:
-        return None
+        self._db.close()
 
     def __enter__(self):
         return self
@@ -110,418 +134,204 @@ class Katalog:
     def __exit__(self, *_):
         self.close()
 
-    def tambah(
-        self, url: str, nama: str | None = None, kata_kunci=(), sumber: str = "manual"
-    ) -> tuple[str | None, bool]:
+    def tambah(self, url: str, nama: str | None = None, kata_kunci=(), sumber: str = "manual") -> tuple[str | None, bool]:
         """Tambahkan atau perbarui jurnal. Hasil: (beranda ternormalisasi, apakah jurnal baru)."""
         beranda = beranda_jurnal(url)
         if not beranda:
             return None, False
         dasar = dasar_instalasi(beranda)
-        sekarang = float(self._jam())
+        sekarang = self._jam()
         nama = " ".join((nama or "").split()) or None
         kata_baru = [k.strip() for k in kata_kunci if k and k.strip()]
-
-        self._sb.table("instalasi").upsert(
-            {"dasar": dasar, "diperbarui": sekarang},
-            on_conflict="dasar",
-            ignore_duplicates=True,
-        ).execute()
-
-        res = (
-            self._sb.table("jurnal")
-            .select("id, nama, kata_kunci")
-            .eq("beranda", beranda)
-            .limit(1)
-            .execute()
-        )
-        rows = res.data or []
-        if rows:
-            row = rows[0]
-            nama_akhir = row.get("nama") or nama
-            kata_lama = [k for k in (row.get("kata_kunci") or "").split(" ; ") if k]
-            kata = list(dict.fromkeys(kata_lama + kata_baru))[:_MAKS_KATA_KUNCI]
-            self._sb.table("jurnal").update(
-                {
-                    "nama": nama_akhir,
-                    "kata_kunci": " ; ".join(kata),
-                    "token": _token(nama_akhir, kata),
-                }
-            ).eq("id", row["id"]).execute()
+        self._db.execute("INSERT OR IGNORE INTO instalasi (dasar, diperbarui) VALUES (?, ?)", (dasar, sekarang))
+        baris = self._db.execute("SELECT id, nama, kata_kunci FROM jurnal WHERE beranda = ?", (beranda,)).fetchone()
+        if baris:
+            nama_akhir = baris[1] or nama
+            kata = list(dict.fromkeys([k for k in baris[2].split(" ; ") if k] + kata_baru))[:_MAKS_KATA_KUNCI]
+            self._db.execute(
+                "UPDATE jurnal SET nama = ?, kata_kunci = ?, token = ? WHERE id = ?",
+                (nama_akhir, " ; ".join(kata), _token(nama_akhir, kata), baris[0]),
+            )
             return beranda, False
-
         kata = list(dict.fromkeys(kata_baru))[:_MAKS_KATA_KUNCI]
-        self._sb.table("jurnal").insert(
-            {
-                "beranda": beranda,
-                "dasar": dasar,
-                "nama": nama,
-                "kata_kunci": " ; ".join(kata),
-                "token": _token(nama, kata),
-                "sumber": sumber,
-                "ditambah": sekarang,
-            }
-        ).execute()
+        self._db.execute(
+            "INSERT INTO jurnal (beranda, dasar, nama, kata_kunci, token, sumber, ditambah) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (beranda, dasar, nama, " ; ".join(kata), _token(nama, kata), sumber, sekarang),
+        )
         return beranda, True
 
     def tambah_banyak(self, data, sumber: str) -> dict:
-        """`data`: iterabel (url, nama, kata_kunci). Diproses per batch agar aman di cloud."""
+        """`data`: iterabel (url, nama, kata_kunci). Satu transaksi supaya impor ribuan jurnal tetap cepat."""
         hasil = {"baru": 0, "diperbarui": 0, "dilewati": 0}
-        sekarang = float(self._jam())
-        items = []
-        for url, nama, kata_kunci in data:
-            beranda = beranda_jurnal(url)
-            if not beranda:
-                hasil["dilewati"] += 1
-                continue
-            dasar = dasar_instalasi(beranda)
-            nama_bersih = " ".join((nama or "").split()) or None
-            kata = list(dict.fromkeys([k.strip() for k in kata_kunci if k and k.strip()]))[:_MAKS_KATA_KUNCI]
-            items.append((beranda, dasar, nama_bersih, kata))
-
-        if not items:
-            return hasil
-
-        # Upsert instalasi unik dulu
-        instalasi_rows = [{"dasar": d, "diperbarui": sekarang} for d in {it[1] for it in items}]
-        for batch in _chunked(instalasi_rows, 500):
-            self._sb.table("instalasi").upsert(batch, on_conflict="dasar", ignore_duplicates=True).execute()
-
-        # Ambil jurnal yang sudah ada untuk menentukan baru vs diperbarui
-        beranda_unik = list({it[0] for it in items})
-        existing = {}
-        for batch in _chunked(beranda_unik, 300):
-            res = self._sb.table("jurnal").select("id, beranda, nama, kata_kunci").in_("beranda", batch).execute()
-            for r in res.data or []:
-                existing[r["beranda"]] = r
-
-        to_insert = []
-        to_update = []
-        for beranda, dasar, nama_bersih, kata in items:
-            if beranda in existing:
-                row = existing[beranda]
-                nama_akhir = row.get("nama") or nama_bersih
-                kata_lama = [k for k in (row.get("kata_kunci") or "").split(" ; ") if k]
-                gabung = list(dict.fromkeys(kata_lama + kata))[:_MAKS_KATA_KUNCI]
-                to_update.append(
-                    {
-                        "id": row["id"],
-                        "beranda": beranda,
-                        "dasar": dasar,
-                        "nama": nama_akhir,
-                        "kata_kunci": " ; ".join(gabung),
-                        "token": _token(nama_akhir, gabung),
-                        "sumber": row.get("sumber") or sumber,
-                    }
-                )
-                hasil["diperbarui"] += 1
-            else:
-                to_insert.append(
-                    {
-                        "beranda": beranda,
-                        "dasar": dasar,
-                        "nama": nama_bersih,
-                        "kata_kunci": " ; ".join(kata),
-                        "token": _token(nama_bersih, kata),
-                        "sumber": sumber,
-                        "ditambah": sekarang,
-                    }
-                )
-                hasil["baru"] += 1
-
-        for batch in _chunked(to_insert, 500):
-            self._sb.table("jurnal").upsert(batch, on_conflict="beranda", ignore_duplicates=True).execute()
-        for row in to_update:
-            row_id = row.pop("id")
-            self._sb.table("jurnal").update(row).eq("id", row_id).execute()
-
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            for url, nama, kata_kunci in data:
+                beranda, baru = self.tambah(url, nama, kata_kunci, sumber)
+                hasil["dilewati" if not beranda else "baru" if baru else "diperbarui"] += 1
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
         return hasil
 
     def jumlah_jurnal(self) -> int:
-        res = self._sb.table("jurnal").select("id", count="exact").limit(1).execute()
-        return int(res.count or 0)
+        return self._db.execute("SELECT COUNT(*) FROM jurnal").fetchone()[0]
 
     def jurnal(self, beranda: str) -> dict | None:
-        res = (
-            self._sb.table("jurnal")
-            .select("beranda, dasar, nama, sumber, status, jumlah_temuan")
-            .eq("beranda", beranda)
-            .limit(1)
-            .execute()
-        )
-        return res.data[0] if res.data else None
+        baris = self._db.execute(
+            "SELECT beranda, dasar, nama, sumber, status, jumlah_temuan FROM jurnal WHERE beranda = ?", (beranda,)
+        ).fetchone()
+        return dict(zip(("beranda", "dasar", "nama", "sumber", "status", "jumlah_temuan"), baris)) if baris else None
 
     def instalasi(self, dasar: str) -> dict | None:
-        res = (
-            self._sb.table("instalasi")
-            .select("dasar, cari_situs, status, blokir_sampai, dicek_tetangga")
-            .eq("dasar", dasar)
-            .limit(1)
-            .execute()
-        )
-        return res.data[0] if res.data else None
+        baris = self._db.execute(
+            "SELECT dasar, cari_situs, status, blokir_sampai, dicek_tetangga FROM instalasi WHERE dasar = ?", (dasar,)
+        ).fetchone()
+        return dict(zip(("dasar", "cari_situs", "status", "blokir_sampai", "dicek_tetangga"), baris)) if baris else None
 
     def pilih(self, token_kueri: set[str], n: int = 100) -> list[dict]:
-        """Jurnal paling sesuai untuk kueri: cocok konsep (dengan padanan), cocok bidang, dan riwayat temuan."""
+        """Jurnal paling sesuai untuk kueri: cocok konsep (dengan padanan), cocok bidang, dan riwayat temuan.
+
+        Jurnal yang bukan OJS, gagal berulang, atau instalasinya sedang diblokir dilewati.
+        """
         kelompok = kelompok_konsep(token_kueri)
         penanda = penanda_bidang(token_kueri)
         riwayat = defaultdict(int)
         if token_kueri:
-            res_r = (
-                self._sb.table("riwayat")
-                .select("jurnal_id, temuan")
-                .in_("kata", list(token_kueri))
-                .execute()
-            )
-            for r in res_r.data or []:
-                riwayat[r["jurnal_id"]] += int(r.get("temuan") or 0)
-
-        sekarang = float(self._jam())
-        res_j = (
-            self._sb.table("jurnal")
-            .select("id, beranda, dasar, nama, token, jumlah_temuan, status, gagal_berturut")
-            .neq("status", "bukan_ojs")
-            .lt("gagal_berturut", GAGAL_MAKS)
-            .execute()
-        )
-        res_i = (
-            self._sb.table("instalasi")
-            .select("dasar, cari_situs, status, gagal_berturut, blokir_sampai")
-            .neq("status", "bukan_ojs")
-            .lt("gagal_berturut", GAGAL_MAKS)
-            .lte("blokir_sampai", sekarang)
-            .execute()
-        )
-        inst_map = {r["dasar"]: r.get("cari_situs") for r in (res_i.data or [])}
-
-        baris = []
-        for r in res_j.data or []:
-            dasar = r["dasar"]
-            if dasar not in inst_map:
-                continue
-            kata = set((r.get("token") or "").split())
-            jid = r["id"]
-            temuan = int(r.get("jumlah_temuan") or 0)
-            baris.append(
-                (
-                    jid,
-                    r["beranda"],
-                    dasar,
-                    r.get("nama"),
-                    temuan,
-                    inst_map[dasar],
-                    [bool(k & kata) for k in kelompok],
-                    bool(penanda & kata),
-                )
-            )
-
+            tanda = ",".join("?" * len(token_kueri))
+            for jid, jumlah in self._db.execute(
+                f"SELECT jurnal_id, SUM(temuan) FROM riwayat WHERE kata IN ({tanda}) GROUP BY jurnal_id",
+                tuple(token_kueri),
+            ):
+                riwayat[jid] = jumlah
+        sekarang, baris = self._jam(), []
+        for jid, beranda, dasar, nama, token, temuan, cari_situs in self._db.execute(
+            "SELECT j.id, j.beranda, j.dasar, j.nama, j.token, j.jumlah_temuan, i.cari_situs FROM jurnal j "
+            "JOIN instalasi i ON i.dasar = j.dasar "
+            "WHERE j.status != 'bukan_ojs' AND j.gagal_berturut < ? AND i.status != 'bukan_ojs' "
+            "AND i.gagal_berturut < ? AND i.blokir_sampai <= ?",
+            (GAGAL_MAKS, GAGAL_MAKS, sekarang),
+        ):
+            kata = set(token.split())
+            baris.append((jid, beranda, dasar, nama, temuan, cari_situs, [bool(k & kata) for k in kelompok], bool(penanda & kata)))
+        # Bobot kelangkaan (IDF): konsep yang jarang muncul di katalog (mis. "greedy") lebih menentukan daripada yang umum.
         df = [sum(b[6][i] for b in baris) for i in range(len(kelompok))]
         bobot = [1 + math.log((len(baris) + 1) / (d + 1)) for d in df]
         calon = []
         for jid, beranda, dasar, nama, temuan, cari_situs, cocok, cocok_bidang in baris:
-            relevan = (
-                2.0 * sum(w for w, c in zip(bobot, cocok) if c)
-                + (1.5 if cocok_bidang else 0.0)
-                + 2.0 * min(riwayat[jid], 3)
-            )
-            if relevan > 0:
+            relevan = 2.0 * sum(w for w, c in zip(bobot, cocok) if c) + (1.5 if cocok_bidang else 0.0) + 2.0 * min(riwayat[jid], 3)
+            if relevan > 0:  # jumlah temuan lama hanya penentu urutan, bukan alasan memilih jurnal yang tak berkaitan
                 nilai = relevan + 0.3 * math.log1p(temuan)
-                calon.append(
-                    (
-                        nilai,
-                        temuan,
-                        -jid,
-                        {"beranda": beranda, "dasar": dasar, "nama": nama, "cari_situs": cari_situs},
-                    )
-                )
+                calon.append((nilai, temuan, -jid, {"beranda": beranda, "dasar": dasar, "nama": nama, "cari_situs": cari_situs}))
         calon.sort(key=lambda c: c[:3], reverse=True)
         return [c[3] for c in calon[:n]]
 
     def catat_temuan(self, temuan_per_beranda: dict[str, int], token_kueri: set[str]) -> None:
         """Catat jurnal yang memberi hasil untuk kata-kata kueri ini, supaya pencarian serupa memilihnya lagi."""
-        sekarang = float(self._jam())
+        sekarang = self._jam()
         for beranda, jumlah in temuan_per_beranda.items():
-            if jumlah <= 0:
+            baris = self._db.execute("SELECT id FROM jurnal WHERE beranda = ?", (beranda,)).fetchone()
+            if not baris or jumlah <= 0:
                 continue
-            res = self._sb.table("jurnal").select("id, jumlah_temuan").eq("beranda", beranda).limit(1).execute()
-            if not res.data:
-                continue
-            row = res.data[0]
-            jid = row["id"]
-            temuan_baru = int(row.get("jumlah_temuan") or 0) + int(jumlah)
-            self._sb.table("jurnal").update(
-                {
-                    "jumlah_temuan": temuan_baru,
-                    "status": "ok",
-                    "gagal_berturut": 0,
-                    "terakhir_dicari": sekarang,
-                }
-            ).eq("id", jid).execute()
-
+            self._db.execute(
+                "UPDATE jurnal SET jumlah_temuan = jumlah_temuan + ?, status = 'ok', gagal_berturut = 0, "
+                "terakhir_dicari = ? WHERE id = ?",
+                (jumlah, sekarang, baris[0]),
+            )
             for kata in token_kueri:
-                res_r = (
-                    self._sb.table("riwayat")
-                    .select("temuan")
-                    .eq("jurnal_id", jid)
-                    .eq("kata", kata)
-                    .limit(1)
-                    .execute()
+                self._db.execute(
+                    "INSERT INTO riwayat VALUES (?, ?, ?) "
+                    "ON CONFLICT (jurnal_id, kata) DO UPDATE SET temuan = temuan + excluded.temuan",
+                    (baris[0], kata, jumlah),
                 )
-                total_kata = int(jumlah) + (int(res_r.data[0]["temuan"]) if res_r.data else 0)
-                self._sb.table("riwayat").upsert(
-                    {"jurnal_id": jid, "kata": kata, "temuan": total_kata},
-                    on_conflict="jurnal_id,kata",
-                ).execute()
 
     def tandai_jurnal(self, beranda: str, status: str) -> None:
         """`ok` (berhasil dicari), `bukan_ojs`, atau `gagal` (gagal berturut-turut 3x membuatnya dilewati)."""
         if status == "gagal":
-            res = self._sb.table("jurnal").select("gagal_berturut").eq("beranda", beranda).limit(1).execute()
-            if res.data:
-                gagal = int(res.data[0].get("gagal_berturut") or 0) + 1
-                self._sb.table("jurnal").update({"gagal_berturut": gagal}).eq("beranda", beranda).execute()
+            self._db.execute("UPDATE jurnal SET gagal_berturut = gagal_berturut + 1 WHERE beranda = ?", (beranda,))
         else:
-            self._sb.table("jurnal").update(
-                {
-                    "status": status,
-                    "gagal_berturut": 0,
-                    "terakhir_dicari": float(self._jam()),
-                }
-            ).eq("beranda", beranda).execute()
+            self._db.execute(
+                "UPDATE jurnal SET status = ?, gagal_berturut = 0, terakhir_dicari = ? WHERE beranda = ?",
+                (status, self._jam(), beranda),
+            )
 
-    def tandai_instalasi(
-        self, dasar: str, *, status: str | None = None, cari_situs: bool | None = None
-    ) -> None:
-        """`status`: `ok`, `bukan_ojs`, `diblokir`, atau `gagal`."""
-        sekarang = float(self._jam())
-        self._sb.table("instalasi").upsert(
-            {"dasar": dasar, "diperbarui": sekarang},
-            on_conflict="dasar",
-            ignore_duplicates=True,
-        ).execute()
+    def tandai_instalasi(self, dasar: str, *, status: str | None = None, cari_situs: bool | None = None) -> None:
+        """`status`: `ok`, `bukan_ojs`, `diblokir` (dilewati selama BLOKIR_DETIK), atau `gagal` (tak terhubung;
+        gagal berturut-turut GAGAL_MAKS kali membuatnya dilewati)."""
+        sekarang = self._jam()
+        self._db.execute("INSERT OR IGNORE INTO instalasi (dasar, diperbarui) VALUES (?, ?)", (dasar, sekarang))
         if status == "gagal":
-            res = self._sb.table("instalasi").select("gagal_berturut").eq("dasar", dasar).limit(1).execute()
-            if res.data:
-                gagal = int(res.data[0].get("gagal_berturut") or 0) + 1
-                self._sb.table("instalasi").update({"gagal_berturut": gagal}).eq("dasar", dasar).execute()
+            self._db.execute("UPDATE instalasi SET gagal_berturut = gagal_berturut + 1 WHERE dasar = ?", (dasar,))
         elif status:
-            blokir = sekarang + BLOKIR_DETIK if status == "diblokir" else 0.0
-            self._sb.table("instalasi").update(
-                {
-                    "status": status,
-                    "blokir_sampai": blokir,
-                    "gagal_berturut": 0,
-                    "diperbarui": sekarang,
-                }
-            ).eq("dasar", dasar).execute()
+            blokir = sekarang + BLOKIR_DETIK if status == "diblokir" else 0
+            self._db.execute(
+                "UPDATE instalasi SET status = ?, blokir_sampai = ?, gagal_berturut = 0, diperbarui = ? WHERE dasar = ?",
+                (status, blokir, sekarang, dasar),
+            )
         if cari_situs is not None:
-            self._sb.table("instalasi").update({"cari_situs": int(cari_situs)}).eq("dasar", dasar).execute()
+            self._db.execute("UPDATE instalasi SET cari_situs = ? WHERE dasar = ?", (int(cari_situs), dasar))
 
     def ambil_cache(self, url: str, ttl: float = TTL_CACHE) -> list[dict] | None:
-        res = self._sb.table("cache_ojs").select("dibuat, hasil").eq("url", url).limit(1).execute()
-        if not res.data:
-            return None
-        row = res.data[0]
-        if self._jam() - float(row["dibuat"]) < ttl:
-            return json.loads(row["hasil"])
-        return None
+        baris = self._db.execute("SELECT dibuat, hasil FROM cache_ojs WHERE url = ?", (url,)).fetchone()
+        return json.loads(baris[1]) if baris and self._jam() - baris[0] < ttl else None
 
     def simpan_cache(self, url: str, hasil: list[dict]) -> None:
-        self._sb.table("cache_ojs").upsert(
-            {
-                "url": url,
-                "dibuat": float(self._jam()),
-                "hasil": json.dumps(hasil, ensure_ascii=False),
-            },
-            on_conflict="url",
-        ).execute()
+        self._db.execute(
+            "INSERT OR REPLACE INTO cache_ojs VALUES (?, ?, ?)", (url, self._jam(), json.dumps(hasil, ensure_ascii=False))
+        )
 
     def jurnal_di_host(self, host: str) -> list[dict]:
         """Jurnal di katalog yang berada di host ini (untuk mode fokus situs)."""
         host = host.lower().removeprefix("www.")
-        res_j = self._sb.table("jurnal").select("beranda, dasar, nama").execute()
-        res_i = self._sb.table("instalasi").select("dasar, cari_situs").execute()
-        inst_map = {r["dasar"]: r.get("cari_situs") for r in (res_i.data or [])}
         hasil = []
-        for r in res_j.data or []:
-            beranda = r["beranda"]
+        for beranda, dasar, nama, cari_situs in self._db.execute(
+            "SELECT j.beranda, j.dasar, j.nama, i.cari_situs FROM jurnal j JOIN instalasi i ON i.dasar = j.dasar"
+        ):
             if urlparse(beranda).netloc.lower().removeprefix("www.") == host:
-                dasar = r["dasar"]
-                hasil.append(
-                    {
-                        "beranda": beranda,
-                        "dasar": dasar,
-                        "nama": r.get("nama"),
-                        "cari_situs": inst_map.get(dasar),
-                    }
-                )
+                hasil.append({"beranda": beranda, "dasar": dasar, "nama": nama, "cari_situs": cari_situs})
         return hasil
 
     def instalasi_untuk_tetangga(self, batas: int) -> list[str]:
-        """Instalasi yang terbukti relevan dan belum pernah dicek daftar jurnalnya."""
-        sekarang = float(self._jam())
-        res_i = (
-            self._sb.table("instalasi")
-            .select("dasar, diperbarui")
-            .eq("dicek_tetangga", 0)
-            .neq("status", "bukan_ojs")
-            .lt("gagal_berturut", GAGAL_MAKS)
-            .lte("blokir_sampai", sekarang)
-            .order("diperbarui", desc=True)
-            .limit(batas * 3)
-            .execute()
-        )
-        calon_dasar = [r["dasar"] for r in (res_i.data or [])]
-        if not calon_dasar:
-            return []
-
-        res_j = (
-            self._sb.table("jurnal")
-            .select("dasar, jumlah_temuan, sumber")
-            .in_("dasar", calon_dasar)
-            .execute()
-        )
-        relevan = {
-            r["dasar"]
-            for r in (res_j.data or [])
-            if int(r.get("jumlah_temuan") or 0) > 0 or r.get("sumber") in ("otomatis", "manual")
-        }
-        return [d for d in calon_dasar if d in relevan][:batas]
+        """Instalasi yang terbukti relevan (pernah memberi hasil atau ditambah otomatis/manual) dan belum pernah
+        dicek daftar jurnalnya."""
+        return [
+            dasar
+            for (dasar,) in self._db.execute(
+                "SELECT i.dasar FROM instalasi i WHERE i.dicek_tetangga = 0 AND i.status != 'bukan_ojs' "
+                "AND i.gagal_berturut < ? AND i.blokir_sampai <= ? AND EXISTS (SELECT 1 FROM jurnal j WHERE j.dasar = i.dasar "
+                "AND (j.jumlah_temuan > 0 OR j.sumber IN ('otomatis', 'manual'))) "
+                "ORDER BY i.diperbarui DESC LIMIT ?",
+                (GAGAL_MAKS, self._jam(), batas),
+            )
+        ]
 
     def tandai_tetangga_dicek(self, dasar: str) -> None:
-        self._sb.table("instalasi").update({"dicek_tetangga": float(self._jam())}).eq("dasar", dasar).execute()
+        self._db.execute("UPDATE instalasi SET dicek_tetangga = ? WHERE dasar = ?", (self._jam(), dasar))
 
     def statistik(self) -> dict:
-        res_j = self._sb.table("jurnal").select("sumber, status, jumlah_temuan").execute()
-        res_i = self._sb.table("instalasi").select("blokir_sampai").execute()
-        sekarang = float(self._jam())
+        def hitung(sql, *arg):
+            return {k: n for k, n in self._db.execute(sql, arg)}
 
-        per_sumber = defaultdict(int)
-        per_status = defaultdict(int)
-        pernah_hasil = 0
-        for r in res_j.data or []:
-            per_sumber[r.get("sumber") or ""] += 1
-            per_status[r.get("status") or ""] += 1
-            if int(r.get("jumlah_temuan") or 0) > 0:
-                pernah_hasil += 1
-
-        diblokir = sum(1 for r in (res_i.data or []) if float(r.get("blokir_sampai") or 0) > sekarang)
         return {
-            "jurnal": len(res_j.data or []),
-            "instalasi": len(res_i.data or []),
-            "per_sumber": dict(per_sumber),
-            "per_status": dict(per_status),
-            "pernah_memberi_hasil": pernah_hasil,
-            "instalasi_diblokir": diblokir,
+            "jurnal": self._db.execute("SELECT COUNT(*) FROM jurnal").fetchone()[0],
+            "instalasi": self._db.execute("SELECT COUNT(*) FROM instalasi").fetchone()[0],
+            "per_sumber": hitung("SELECT sumber, COUNT(*) FROM jurnal GROUP BY sumber"),
+            "per_status": hitung("SELECT status, COUNT(*) FROM jurnal GROUP BY status"),
+            "pernah_memberi_hasil": self._db.execute("SELECT COUNT(*) FROM jurnal WHERE jumlah_temuan > 0").fetchone()[0],
+            "instalasi_diblokir": self._db.execute(
+                "SELECT COUNT(*) FROM instalasi WHERE blokir_sampai > ?", (self._jam(),)
+            ).fetchone()[0],
         }
 
     def daftar(self, cari: str | None = None, batas: int = 50) -> list[dict]:
-        q = self._sb.table("jurnal").select("nama, beranda, sumber, status, jumlah_temuan")
+        sql = "SELECT nama, beranda, sumber, status, jumlah_temuan FROM jurnal"
+        arg: tuple = ()
         if cari:
-            pola = f"%{cari}%"
-            q = q.or_(f"nama.ilike.{pola},beranda.ilike.{pola},kata_kunci.ilike.{pola}")
-        res = q.order("jumlah_temuan", desc=True).order("ditambah", desc=True).limit(batas).execute()
-        return res.data or []
+            sql += " WHERE nama LIKE ? OR beranda LIKE ? OR kata_kunci LIKE ?"
+            arg = (f"%{cari}%",) * 3
+        sql += " ORDER BY jumlah_temuan DESC, ditambah DESC LIMIT ?"
+        kolom = ("nama", "beranda", "sumber", "status", "jumlah_temuan")
+        return [dict(zip(kolom, baris)) for baris in self._db.execute(sql, (*arg, batas))]
 
 
 def baca_csv_doaj(teks: str, negara: str = "Indonesia") -> list[tuple[str, str, list[str]]]:
@@ -531,6 +341,7 @@ def baca_csv_doaj(teks: str, negara: str = "Indonesia") -> list[tuple[str, str, 
         if (baris.get("Country of publisher") or "").strip() != negara:
             continue
         kata = [k.strip() for k in (baris.get("Keywords") or "").split(",")]
+        # "Subjects" berformat "Medicine: Pharmacy and materia medica | Education: Theory and practice of education".
         kata += [s.strip() for s in re.split(r"[|:]", baris.get("Subjects") or "")]
         if alternatif := (baris.get("Alternative title") or "").strip():
             kata.append(alternatif)
@@ -550,4 +361,4 @@ def impor_doaj(katalog: Katalog, lapor=lambda pesan: None, teks_csv: str | None 
         teks_csv = jawaban.content.decode("utf-8-sig")
     data = baca_csv_doaj(teks_csv)
     lapor(f"Menyimpan {len(data)} jurnal Indonesia ke katalog...")
-    return {"jurnal_indonesia": len(data), **katalog.tambah_banyak(data, "doaj")}
+    return {"jurnal_indonesia": len(data), **katalog.tambah_banyak(data, "doaj")} 
