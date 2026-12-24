@@ -3,11 +3,16 @@ mengelola katalog situs jurnal yang dicari langsung.
 
 Jalankan, lalu buka http://127.0.0.1:8000 di browser:
     .venv\\Scripts\\python.exe web_jurnal.py
+
+Akses dilindungi password: isi variabel lingkungan SANDI, lalu login dengan username "admin".
 """
 
 import argparse
+import base64
+import hmac
 import json
 import logging
+import os
 import sys
 import threading
 import traceback
@@ -21,7 +26,6 @@ from jurnal.terkait import InputTidakValid, cari_terkait
 
 HALAMAN_UTAMA = Path(__file__).resolve().parent / "web" / "index.html"
 HALAMAN_ADMIN = Path(__file__).resolve().parent / "web" / "admin.html"
-LOKAL = ("127.0.0.1", "localhost")
 MAKS_ISI = 512 * 1024  # byte isi permintaan POST
 MAKS_URL_TAMBAH = 500
 _kunci_pencarian = threading.Lock()
@@ -51,11 +55,16 @@ class Penangan(BaseHTTPRequestHandler):
             super().log_message(format, *args)
 
     def _lokal(self) -> bool:
-        asal = self.headers.get("Origin")
-        if self.headers.get("Host", "").rsplit(":", 1)[0] not in LOKAL or (asal and urlparse(asal).hostname not in LOKAL):
-            self._kirim_json(403, {"galat": "Hanya untuk akses lokal."})
-            return False
-        return True
+        sandi = os.environ.get("SANDI", "")
+        benar = "Basic " + base64.b64encode(f"admin:{sandi}".encode()).decode()
+        masuk = self.headers.get("Authorization", "")
+        if sandi and hmac.compare_digest(masuk.encode(), benar.encode()):
+            return True
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Paper Browser"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return False
 
     def do_GET(self) -> None:
         if not self._lokal():
